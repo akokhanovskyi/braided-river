@@ -3,6 +3,7 @@
 An opinionated Git branching and semantic versioning model for people who don't want to reinvent a wheel.
 
 [![Braided River](https://img.shields.io/badge/versioning-Braided_River-blue)](https://github.com/akokhanovskyi/braided-river)
+[![Build](https://github.com/akokhanovskyi/braided-river/actions/workflows/build.yml/badge.svg)](https://github.com/akokhanovskyi/braided-river/actions/workflows/build.yml)
 
 
 ## Selling points
