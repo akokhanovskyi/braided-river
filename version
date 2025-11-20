@@ -1,0 +1,367 @@
+#!/bin/bash
+
+# MIT License
+#
+# Copyright (c) 2025 Andrew Kokhanovskyi
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+function print_help() {
+    cat <<-EOF
+$(basename -- $0) automatically assigns semantic versions to git revisions.
+
+The script operation relies on several conventions:
+1. Branching model is trunk-based development (see TRUNK_BRANCH variable) with
+   release branches stemming off the trunk at release points.
+2. Versions are stored as git tags in the source repository trunk and release
+   branches. Tags are formatted as "vX.Y.Z", where X, Y, and Z are the major,
+   minor, and patch version numbers respectively. You can have other tags in the
+   repository as long as their format does not conflict with version tags.
+3. Release branch names must be formatted as "release/X.Y"; tags on the release
+   branch are expected to match the major and minor version numbers defined by
+   the release branch (see also RELEASE_BRANCH_PREFIX environment variable).
+4. Repository must be initialized with at least one reachable "base" version
+   tag on the trunk ("base" meaning with patch version 0).
+
+Invoking the script on:
+- a version tagged revision always yields the latest created version tag
+- an untagged revision on trunk or a release branch increments the patch version
+  of the latest matching release tag
+- an untagged revision elsewhere on the repository results in the latest tag and
+  a pre-release identifier based on the current branch name.
+  For example, "v1.2.3-feature-PRJ-123-versioning" if the current branch is
+  "feature/PRJ-123-versioning" and the latest tag is "v1.2.3".
+  Note:
+  - Characters other than alphanumeric are replaced with dashes for semver
+    compliance.
+  - In case the branch name is longer than 32 characters, it's truncated and an
+    8-character hash of the branch name is appended to the tag.
+  - Pre-release identifiers can be further customized via the
+    UNSTABLE_PREFIX, UNSTABLE_SEPARATOR, and UNSTABLE_SUFFIX environment
+    variables documented below for compatibility with various technology-specific
+    versioning schemes (Java, Python, etc.).
+
+Syntax:
+    $(basename -- $0) [options] [command]
+
+Options:
+    --push  Modifies tag and release commands to push changes to the remote.
+
+Commands:
+    get     Get the version number for the current HEAD (without 'v' prefix).
+    tag     Tag the current HEAD with the version number (trunk or release
+            branches only).
+    release Create a new release branch and apply the next minor version tag
+            at the current HEAD (only works on trunk).
+    status  Print status information on the current HEAD.
+    help    Print this help message.
+
+Environment variables:
+    TRUNK_BRANCH
+            Name of the trunk branch (string, default "master").
+    RELEASE_BRANCH_PREFIX
+            Prefix for release branches (string, default "release/").
+    REMOTE
+            Name of the remote repository (string, default "origin").
+    UNSTABLE_PREFIX
+            Prefix to prepend pre-release identifiers with:
+            e.g. first "-" in "1.2.3-feature-XYZ" (string, default "-").
+            The default one conforms to SemVer specification, while, for
+            example, for PyPa local version label compatibility you
+            might want a '+'.
+    UNSTABLE_SEPARATOR
+            Separator to use within pre-release identifiers:
+            e.g. second "-" in "1.2.3-feature-XYZ" (string, default "-").
+    UNSTABLE_SUFFIX
+            Suffix to append to the pre-release identifier when not on a release
+            or trunk branch: e.g. "-SNAPSHOT" (string, default "").
+EOF
+}
+
+
+TRUNK_BRANCH=${TRUNK_BRANCH:=master}
+RELEASE_BRANCH_PREFIX=${RELEASE_BRANCH_PREFIX:=release/}
+REMOTE=${REMOTE:=origin}
+UNSTABLE_PREFIX=${UNSTABLE_PREFIX:=-}
+UNSTABLE_SEPARATOR=${UNSTABLE_SEPARATOR:=-}
+UNSTABLE_SUFFIX=${UNSTABLE_SUFFIX:=}
+MAX_PRERELEASE_ID_LENGTH=32
+CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+
+# Matching semver tags with globs is tricky because they don't support matching multiple occurrences of a digit.
+# This is a workaround that:
+# - first excludes all tags that don't start with v
+# - then those that start with v but contain anything other than digits and dots
+# - then those that have more than two dots
+# - and finally matches tags that start with v and contain at least one digit in each of the three versions.
+SEMVER_MATCH="--exclude=[!v]* --exclude=v*[!0-9.]* --exclude=*\.*\.*\.* --match=v[0-9]*\.[0-9]*\.[0-9]*"
+
+
+# Get latest reachable version tag (vX.Y.Z). This may not match the branch version.
+function get_latest_tag() {
+    git describe --tags --first-parent ${SEMVER_MATCH} --abbrev=0 HEAD 2> /dev/null
+}
+
+# Get latest base tag (vX.Y.0).
+function get_base_tag() {
+    git describe --tags --first-parent ${SEMVER_MATCH} --no-match --match=v[0-9]*\.[0-9]*\.0 --abbrev=0 HEAD 2> /dev/null
+}
+
+# Get the latest tag matching the given major/minor version (see also trunk_branch_version and release_branch_version).
+#
+# Args:
+#   $1: The major/minor version number (X.Y).
+#
+# Returns:
+#   Latest tag matching the given version number (vX.Y.Z).
+function get_latest_version_tag() {
+    git describe --tags --first-parent ${SEMVER_MATCH} --no-match --match=v$1\.[0-9]* --abbrev=0 HEAD 2> /dev/null
+}
+
+# Returns whether the current HEAD is version tagged.
+function is_head_tagged() {
+    git describe --tags ${SEMVER_MATCH} --exact-match HEAD > /dev/null 2>&1
+}
+
+# Get the version tag for the current HEAD, assuming it exists (vX.Y.Z).
+function get_head_tag() {
+    git describe --tags ${SEMVER_MATCH} --exact-match HEAD 2> /dev/null
+}
+
+# Returns whether the current HEAD points to the tip of the trunk.
+function is_on_trunk() {
+    [[ "${CURRENT_BRANCH}" == "${TRUNK_BRANCH}" ]]
+}
+
+# Returns whether the current HEAD points to the tip of a release branch.
+function is_on_release() {
+    [[ "${CURRENT_BRANCH}" =~ ^${RELEASE_BRANCH_PREFIX}[0-9]+\.[0-9]+$ ]]
+}
+
+# Returns the major/minor version combination from the base version tag of the trunk branch (X.Y).
+function trunk_branch_version() {
+    local base_tag=$(get_base_tag)
+    if [[ -z "${base_tag}" ]]; then
+        echo "No reachable base version tag on ${TRUNK_BRANCH} branch"
+        exit 1
+    fi
+
+    local base_version=${base_tag#v}
+
+    echo "${base_version%\.0}"
+}
+
+# Returns the major/minor version combination from the current release branch name (X.Y of the "release/X.Y").
+# Note that this is deliberately different from trunk_branch_version() because there is an incremented version tag for
+# the trunk at the release branching point - which is not what we're looking for when on the release branch.
+function release_branch_version() {
+    echo "${CURRENT_BRANCH#${RELEASE_BRANCH_PREFIX}}"
+}
+
+
+# Increment a semantic version in a tag.
+#
+# Args:
+#   $1: Version tag to increment (vX.Y.Z).
+#   $2: Part of the version to increment ("major", "minor", or "patch").
+#
+# Returns:
+#   The incremented version tag (vX.Y.Z).
+function increment_tag_version() {
+    local version="${1:1}"
+    local parts=(${version//./ })
+    local major=${parts[0]}
+    local minor=${parts[1]}
+    local patch=${parts[2]}
+
+    case "$2" in
+        major)
+            ((major++))
+            minor=0
+            patch=0
+            ;;
+        minor)
+            ((minor++))
+            patch=0
+            ;;
+        patch)
+            ((patch++))
+            ;;
+    esac
+
+    echo "v${major}.${minor}.${patch}"
+}
+
+
+# Check if there is a reachable base version tag (vX.Y.0) in the repository.
+function check_base_tag() {
+    if [[ -z "$(get_base_tag)" ]]; then
+        echo "No reachable base version tags found in the repository"
+        exit 1
+    fi
+}
+
+
+# Get version for the current HEAD (X.Y.Z).
+function get_version() {
+    if is_head_tagged; then
+        # Head is already tagged: use the latest tag version as is regardless of the current branch
+        local version=$(get_head_tag)
+    elif is_on_trunk; then
+        # Untagged head on the trunk branch: increment the patch version of the latest matching version tag
+        local version=$(increment_tag_version $(get_latest_version_tag $(trunk_branch_version)) "patch")
+    elif is_on_release; then
+        # Untagged head on a release branch: increment the patch version of the latest matching version tag
+        local version=$(increment_tag_version $(get_latest_version_tag $(release_branch_version)) "patch")
+    else
+        # Untagged head elsewhere: use the latest tag and append a pre-release identifier based on the current branch name
+        local prerelease_id="${CURRENT_BRANCH//[^a-zA-Z0-9]/${UNSTABLE_SEPARATOR}}"
+        if [[ ${#CURRENT_BRANCH} -gt ${MAX_PRERELEASE_ID_LENGTH} ]]; then
+            # When the branch name is too long, use the hash of the branch name to avoid pre-release identifier name conflicts
+            local branch_name_hash="$(echo ${CURRENT_BRANCH} | sha1sum)"
+            local hash_tag_suffix="${UNSTABLE_SEPARATOR}${branch_name_hash:0:8}"
+        fi
+
+        # Fully expanded pre-release version, e.g.:
+        # - "1.2.3-feature-PRJ-123-versioning"
+        # - "1.2.3-very-long-feature-name-abcdef12"
+        # - "1.2.3-feature-XYZ-SNAPSHOT"
+        # - "1.2.3+feature.XYZ"
+        local version="$(get_latest_tag)${UNSTABLE_PREFIX}${prerelease_id:0:MAX_PRERELEASE_ID_LENGTH}${hash_tag_suffix}${UNSTABLE_SUFFIX}"
+    fi
+
+    echo "${version#v}"
+}
+
+
+# Tag the current HEAD with the version number.
+#
+# Args:
+#   $1: Whether to push the tag to the remote ("true" or empty/"false").
+function tag_version() {
+    if is_head_tagged; then
+        echo "HEAD is already tagged"
+        exit 0
+    elif ! is_on_trunk && ! is_on_release; then
+        echo "HEAD is not on the trunk or release branch: not going to tag"
+        exit 0
+    fi
+
+    local version="$(get_version)"
+    echo "Tagging HEAD with v${version}"
+    git tag -am "Auto-assign tag v${version}" "v${version}" || exit $?
+
+    if [[ "$1" == "true" ]]; then
+        echo "Pushing tag v${version} to ${REMOTE}"
+        git push ${REMOTE} "v${version}" || exit $?
+    fi
+}
+
+
+# Release the current HEAD assuming it's at the tip of the trunk.
+#
+# Args:
+#   $1: Whether to push the branch and next version tag to the remote ("true" or empty/"false").
+function release() {
+    if ! is_on_trunk; then
+        echo "HEAD is not on the trunk branch"
+        exit 1
+    elif ! is_head_tagged; then
+        echo "HEAD is not version tagged: likely a broken revision, cautiously backing off"
+        exit 1
+    fi
+
+    local trunk_version=$(trunk_branch_version)
+    if [[ "$(get_latest_version_tag ${trunk_version})" == "v${trunk_version}.0" ]]; then
+        echo "No revisions since v${trunk_version}.0: nothing to release"
+        exit 1
+    fi
+
+    local release_branch="${RELEASE_BRANCH_PREFIX}${trunk_version}"
+    echo "Releasing ${trunk_version} as branch ${release_branch}"
+    git branch "${release_branch}" || exit $?
+
+    if [[ "$1" == "true" ]]; then
+        echo "Pushing branch ${release_branch} to ${REMOTE}"
+        git push ${REMOTE} "${release_branch}" || exit $?
+    fi
+
+    local next_version=$(increment_tag_version "v${trunk_version}.0" "minor")
+    echo "Switching trunk to track next version ${next_version}"
+    git tag -am "Track next version ${next_version}" "${next_version}" || exit $?
+
+    if [[ "$1" == "true" ]]; then
+        echo "Pushing tag ${next_version} to ${REMOTE}"
+        git push ${REMOTE} "${next_version}" || exit $?
+    fi
+}
+
+
+# Print status information about the current HEAD.
+function print_status() {
+    echo "Current branch:   ${CURRENT_BRANCH}"
+    echo ""
+    if is_on_trunk; then
+        echo "Trunk branch:     $(trunk_branch_version)"
+        echo "Latest tag:       $(get_latest_version_tag $(trunk_branch_version))"
+    elif is_on_release; then
+        echo "Release branch:   $(release_branch_version)"
+        echo "Latest tag:       $(get_latest_version_tag $(release_branch_version))"
+    else
+        echo "Feature branch"
+        echo "Latest tag:       $(get_latest_tag)"
+    fi
+    echo ""
+    if is_head_tagged; then
+        echo "Head tag:         $(get_head_tag)"
+    else
+        echo "Head is not tagged"
+    fi
+    echo "Head version:     $(get_version)"
+}
+
+
+# Main
+
+PUSH="false"
+
+for opt in "$@"; do
+    case "$opt" in
+        --push)
+            PUSH="true"
+            ;;
+        get)
+            check_base_tag
+            get_version
+            ;;
+        tag)
+            check_base_tag
+            tag_version "${PUSH}"
+            ;;
+        release)
+            release "${PUSH}"
+            ;;
+        status)
+            print_status
+            ;;
+        *)
+            print_help
+            ;;
+    esac
+done
