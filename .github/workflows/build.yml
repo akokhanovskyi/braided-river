@@ -2,12 +2,14 @@ name: Build
 
 on:
   push:
+  pull_request:
 
 permissions:
   contents: write
 
 jobs:
   test:
+    name: Run Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -28,7 +30,11 @@ jobs:
           pytest -q tests/
 
   tag:
+    name: Tag Version
     needs: test
+    if: >
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (full history)
