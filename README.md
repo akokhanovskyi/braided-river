@@ -52,50 +52,6 @@ See `version help` for more details.
 
 `version --push release` also pushes everything to remote.
 
-This diagram summarizes both versioning and releasing.
-
-```mermaid
----
-config:
-    theme: 'base'
-    gitgraph:
-        parallelCommits: true
-        showCommitLabel: false
-        rotateCommitLabel: false
----
-gitGraph :
-    commit id: "0" tag: "v1.0.0"
-    branch feat-1
-    commit id: "2" tag: "v1.0.1"
-    branch feat-2
-    checkout feat-1
-    merge main id: "3"
-    checkout main
-    merge feat-1 tag: "v1.0.2" id: "4"
-    checkout feat-2
-    commit id: "5"
-    commit id: "6"
-    merge main id: "7"
-    checkout main
-    merge feat-2 tag: "v1.0.3" tag: "v1.1.0" id: "8"
-
-    branch release/1.0
-    branch fix-1
-    commit id: "9"
-    checkout release/1.0
-    merge fix-1 tag: "v1.0.4" id: "10"
-
-    checkout main
-    commit tag: "v1.1.1" id: "11"
-```
-
-When you execute `version release` for `1.0`, it effectively "releases" the state corresponding to `v1.0.3`.
-This means versioning begins with the development of a release, not its completion.
-A subsequent fix to the `1.0` release branch becomes `v1.0.4`.
-
-Braided River is pragmatic, not [sentimental](https://github.com/dominictarr/sentimental-versioning#readme) and aligns with continuous delivery principles.
-You'll soon get used to this.
-
 
 ## Release support
 
@@ -114,6 +70,80 @@ Well, sometimes you need to support a past release.
    5. Rinse and repeat until your fix lands on the trunk.
 
 In case you wonder: yes, you can (almost fully) automate the propagation with some CI spells.
+
+
+## Walkthrough
+
+This diagram summarizes versioning, releasing, and release maintenance.
+
+```mermaid
+---
+config:
+    theme: 'base'
+    gitgraph:
+        parallelCommits: true
+        showCommitLabel: false
+        rotateCommitLabel: false
+---
+gitGraph :
+    commit id: "0" tag: "v1.0.0"
+    branch feature/1
+    commit id: "1"
+    checkout main
+    branch feature/2
+    commit id: "2"
+    checkout main
+    merge feature/1 tag: "v1.0.1" id: "3"
+    checkout feature/2
+    merge main id: "4"
+    checkout main
+    merge feature/2 tag: "v1.0.2" tag: "v1.1.0" id: "5"
+
+    branch release/1.0
+    branch fix/1
+    commit id: "6"
+    checkout release/1.0
+    merge fix/1 tag: "v1.0.3" id: "7"
+
+    checkout main
+    commit id: "8" tag: "v1.1.1"
+    branch fix/1-up-1-1
+    merge release/1.0 id: "9"
+    commit id: "10"
+    checkout main
+    merge fix/1-up-1-1 tag: "v1.1.2" id: "11"
+```
+
+Let's look at commits one by one:
+
+0. Initial `main` commit, manually tagged as `v1.0.0`.
+1. Alice creates `feature/1` from `main` and starts working on a feature.
+   CI does not tag a commit on a non-stable branch, but `version get` returns `v1.0.0-feature-1` for build artifacts.
+2. Bob creates `feature/2` from `main` and starts another feature.
+3. Alice finishes her feature and squash merges it back to `main`.
+   CI completes and assigns `v1.0.1`.
+4. Bob merges `main` in so `feature/2` is up to date.
+5. Bob squash merges `feature/2` back into `main`.
+   CI completes and assigns `v1.0.2`.
+   Bob runs `version release`, which creates `release/1.0` branch and sets `v1.1.0` tag.
+6. Chuck wakes up and realizes there's a bug in release 1.0.
+   He branches `fix/1` off `release/1.0` and implements a fix.
+7. Chuck squash merges `fix/1` back to `release/1.0`.
+   CI completes and assigns `v1.0.3`.
+8. Meanwhile, Alice and Bob happily merge a new feature into `main`, creating `v1.1.1`. (Feature branch not shown for brevity.)
+9. Chuck branches `fix/1-up-1-1` off `main` and merges `release/1.0` to propagate his fix.
+10. Obviously, that does not work with new code from Alice and Bob, so Chuck fixes up code and tests.
+11. Chuck merges `fix/1-up-1-1` back to `main`.
+    Optionally, he uses a merge commit here to preserve traceability to the origin of the fix.
+
+---
+
+Note how when you execute `version release` for `1.0`, it effectively "releases" the state corresponding to `v1.0.2`.
+This means versioning begins with the development of a release, not its completion.
+A subsequent fix to the `1.0` release branch becomes `v1.0.3`.
+
+Braided River is pragmatic -- not [sentimental](https://github.com/dominictarr/sentimental-versioning#readme) -- and aligns with continuous delivery principles.
+You'll soon get used to this.
 
 
 ## Getting started
@@ -135,10 +165,11 @@ Now we're talking.
 
 ### What technologies are compatible?
 
-Works perfectly with:
+Tested and works perfectly with:
 
 - go
 - Java
+- C#
 - Python (with some quirks for PyPa local version label compatibility on unstable branches: see `version help`)
 - C/C++
 - JS (React)
@@ -164,8 +195,8 @@ Pass the value to your build system.
 
 ### Should I only run `version tag` on stable branches?
 
-You can do run it on feature branches too, it will neither create a tag or report failure.
-This is to simplify your pipelines.
+Technically yes, but there is no harm in running it on feature branches too.
+This will neither create a tag nor report a failure.
 
 
 ### Why is it called Braided River?
